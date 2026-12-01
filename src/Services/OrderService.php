@@ -11,6 +11,7 @@ use Obelaw\Ium\Sales\Enums\OrderStatus;
 use Obelaw\Ium\Sales\Enums\SalesConfigEnum;
 use Obelaw\Ium\Sales\Events\OrderCancelled;
 use Obelaw\Ium\Sales\Events\SalesOrderConfirmed;
+use Obelaw\Ium\Sales\Events\SalesOrderCreated;
 use Obelaw\Ium\Sales\Exceptions\CannotCancelReleasedOrderException;
 use Obelaw\Ium\Sales\Exceptions\InvalidOrderStateTransitionException;
 use Obelaw\Ium\Sales\Models\SalesOrder;
@@ -96,6 +97,8 @@ final class OrderService
                 originChannel: $order->channel_code,
                 after: ['status' => OrderStatus::Draft->value, 'grand_total' => $order->grand_total]
             );
+
+            event(new SalesOrderCreated($order));
 
             return $order->load('lines');
         });
