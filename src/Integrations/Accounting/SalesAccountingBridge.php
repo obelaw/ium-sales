@@ -6,7 +6,10 @@ namespace Obelaw\Ium\Sales\Integrations\Accounting;
 
 use Illuminate\Support\Facades\Log;
 use Obelaw\Ium\Sales\Enums\SalesConfigEnum;
+use Obelaw\Ium\Sales\Models\FulfillmentBatch;
+use Obelaw\Ium\Sales\Models\FulfillmentBatchLine;
 use Obelaw\Ium\Sales\Models\ReturnMerchandiseAuthorization;
+use Obelaw\Ium\Sales\Models\RmaLine;
 use Obelaw\Ium\Sales\Models\SalesOrder;
 use Obelaw\Ium\Sales\Models\SalesOrderPayment;
 use Obelaw\Ium\Support\Money;
@@ -46,6 +49,101 @@ class SalesAccountingBridge
     }
 
     /**
+     * Accounting keeps an entry it refuses, with the reason, so the user can fix it and send it again.
+     *
+     * @param array<string, mixed> $payload
+     */
+    private function post(array $payload): ?object
+    {
+        $acl = ium()->accounting()->acl();
+        // Until the workspace is migrated there is nowhere to keep a refused entry, so it is posted directly
+        if (method_exists($acl, 'submit') && $acl->isReady()) {
+            return $acl->submit($payload)?->journalEntry;
+        }
+
+        return $acl->ingest((self::ACL_DTO_CLASS)::fromArray($payload));
+    }
+
+    /**
+     * Cost of the goods of a shipment, once the stock answered with it. A cost that is not complete is
+     * not posted in part.
+     *
+     * Debit: Cost of Goods Sold (5000)
+     * Credit: Inventory (1200)
+     */
+    public function postShipmentCost(FulfillmentBatch $batch): ?object
+    {
+        $lines = $batch->lines->filter(static fn (FulfillmentBatchLine $line): bool => $line->stock_lots !== null);
+        if ($lines->contains(static fn (FulfillmentBatchLine $line): bool => $line->cost === null)) {
+            return null;
+        }
+
+        return $this->postCost((float) $lines->sum('cost'), true, [
+            'event_name' => 'sales.goods_shipped',
+            'document_reference' => $batch->order?->order_number ?? $batch->batch_number,
+            'transaction_date' => $batch->shipped_at?->format('Y-m-d') ?? date('Y-m-d'),
+            'source_type' => 'sales_fulfillment_batch',
+            'source_id' => $batch->id,
+            'idempotency_key' => 'sales:shipment:cost:' . $batch->id,
+            'narration' => sprintf('Cost of goods shipped [%s]', $batch->batch_number),
+        ]);
+    }
+
+    /**
+     * Returned goods are back in the stock: their cost comes back too.
+     */
+    public function postReturnedCost(RmaLine $line): ?object
+    {
+        $lots = $line->stock_lots ?? [];
+        if (in_array(0.0, array_map(static fn (array $lot): float => (float) $lot['unit_cost'], $lots), true)) {
+            return null;
+        }
+
+        return $this->postCost(array_sum(array_map(static fn (array $lot): float => $lot['quantity'] * $lot['unit_cost'], $lots)), false, [
+            'event_name' => 'sales.goods_returned',
+            'document_reference' => $line->rma->rma_number,
+            'transaction_date' => date('Y-m-d'),
+            'source_type' => 'rma',
+            'source_id' => $line->rma_id,
+            'idempotency_key' => 'sales:return:cost:' . $line->id,
+            'narration' => sprintf('Cost of goods returned [%s]', $line->rma->rma_number),
+        ]);
+    }
+
+    /**
+     * @param array<string, mixed> $payload
+     */
+    private function postCost(float $cost, bool $sold, array $payload): ?object
+    {
+        if (! $this->isAvailable()) {
+            return null;
+        }
+
+        try {
+            $currency = ium()->accounting()->currencies()->base()->code;
+            $amount = Money::fromMajor(round($cost, 4), $currency)->amount;
+            if ($amount <= 0) {
+                return null;
+            }
+
+            $cogs = (string) ium_config(SalesConfigEnum::AccountingCogsCode, '5000');
+            $inventory = (string) ium_config(SalesConfigEnum::AccountingInventoryCode, '1200');
+
+            return $this->post($payload + [
+                'currency' => $currency,
+                'auto_post' => (bool) ium_config(SalesConfigEnum::AccountingAutoPost, true),
+                'amount' => $amount,
+                'debit_account_code' => $sold ? $cogs : $inventory,
+                'credit_account_code' => $sold ? $inventory : $cogs,
+            ]);
+        } catch (Throwable $e) {
+            Log::warning(sprintf('SalesAccountingBridge: failed to post [%s]: %s', $payload['idempotency_key'], $e->getMessage()), ['exception' => $e]);
+
+            return null;
+        }
+    }
+
+    /**
      * Ingest commercial invoice into Accounting General Ledger.
      *
      * Multi-line zero-sum voucher when tax or shipping is present:
@@ -67,7 +165,6 @@ class SalesAccountingBridge
         }
 
         try {
-            $dtoClass = self::ACL_DTO_CLASS;
             $receivablesCode = (string) ium_config(SalesConfigEnum::AccountingReceivablesCode, '1100');
             $revenueCode = (string) ium_config(SalesConfigEnum::AccountingRevenueCode, '4000');
             $taxPayableCode = (string) ium_config(SalesConfigEnum::AccountingTaxPayableCode, '2200');
@@ -143,10 +240,10 @@ class SalesAccountingBridge
                 $payload['credit_account_code'] = $revenueCode;
             }
 
-            $dto = $dtoClass::fromArray($payload);
-
-            /** @var object $entry */
-            $entry = ium()->accounting()->acl()->ingest($dto);
+            $entry = $this->post($payload);
+            if ($entry === null) {
+                return null;
+            }
 
             $meta = $order->metadata ?? [];
             $meta['accounting_journal_entry_id'] = $entry->id;
@@ -185,12 +282,11 @@ class SalesAccountingBridge
         }
 
         try {
-            $dtoClass = self::ACL_DTO_CLASS;
             $bankCode = (string) ium_config(SalesConfigEnum::AccountingBankCode, '1010');
             $receivablesCode = (string) ium_config(SalesConfigEnum::AccountingReceivablesCode, '1100');
             $autoPost = (bool) ium_config(SalesConfigEnum::AccountingAutoPost, true);
 
-            $dto = $dtoClass::fromArray([
+            $entry = $this->post([
                 'event_name' => 'sales.payment.received',
                 'document_reference' => $payment->payment_reference,
                 'transaction_date' => $payment->paid_at?->format('Y-m-d') ?? date('Y-m-d'),
@@ -209,9 +305,9 @@ class SalesAccountingBridge
                     'payment_method' => $payment->payment_method,
                 ],
             ]);
-
-            /** @var object $entry */
-            $entry = ium()->accounting()->acl()->ingest($dto);
+            if ($entry === null) {
+                return null;
+            }
 
             $meta = $payment->metadata ?? [];
             $meta['accounting_journal_entry_id'] = $entry->id;
@@ -249,12 +345,11 @@ class SalesAccountingBridge
         }
 
         try {
-            $dtoClass = self::ACL_DTO_CLASS;
             $returnsCode = (string) ium_config(SalesConfigEnum::AccountingReturnsCode, '4200');
             $receivablesCode = (string) ium_config(SalesConfigEnum::AccountingReceivablesCode, '1100');
             $autoPost = (bool) ium_config(SalesConfigEnum::AccountingAutoPost, true);
 
-            $dto = $dtoClass::fromArray([
+            $entry = $this->post([
                 'event_name' => 'sales.rma.credit_approved',
                 'document_reference' => $rma->rma_number,
                 'transaction_date' => date('Y-m-d'),
@@ -273,9 +368,9 @@ class SalesAccountingBridge
                     'reason_code' => $rma->reason_code,
                 ],
             ]);
-
-            /** @var object $entry */
-            $entry = ium()->accounting()->acl()->ingest($dto);
+            if ($entry === null) {
+                return null;
+            }
 
             $meta = $rma->metadata ?? [];
             $meta['accounting_journal_entry_id'] = $entry->id;
@@ -301,21 +396,24 @@ class SalesAccountingBridge
             return null;
         }
 
-        $journalEntryId = $order->metadata['accounting_journal_entry_id'] ?? null;
-        if (! $journalEntryId) {
-            return null;
-        }
-
         try {
             $modelClass = '\Obelaw\Ium\Accounting\Models\JournalEntry';
             if (! class_exists($modelClass)) {
                 return null;
             }
 
-            $journalEntry = $modelClass::find((int) $journalEntryId);
+            $acl = ium()->accounting()->acl();
+            if (method_exists($acl, 'withdraw')) {
+                $acl->withdraw('sales:order:invoice:' . $order->id);
+            }
+
+            // An invoice that was refused and sent again is not in the metadata of the order
+            $journalEntry = $modelClass::find((int) ($order->metadata['accounting_journal_entry_id'] ?? 0))
+                ?? $modelClass::where('idempotency_key', 'sales:order:invoice:' . $order->id)->first();
             if (! $journalEntry) {
                 return null;
             }
+            $journalEntryId = $journalEntry->id;
 
             $statusValue = is_object($journalEntry->status) ? $journalEntry->status->value : (string) $journalEntry->status;
             if ($statusValue !== 'posted') {
