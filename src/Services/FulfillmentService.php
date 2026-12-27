@@ -14,6 +14,7 @@ use Obelaw\Ium\Sales\Events\FulfillmentBatchReleased;
 use Obelaw\Ium\Sales\Events\OrderSplitted;
 use Obelaw\Ium\Sales\Exceptions\InsufficientInventoryException;
 use Obelaw\Ium\Sales\Exceptions\InvalidOrderStateTransitionException;
+use Obelaw\Ium\Sales\Integrations\Inventory\InventoryBridge;
 use Obelaw\Ium\Sales\Models\FulfillmentBatch;
 use Obelaw\Ium\Sales\Models\FulfillmentBatchLine;
 use Obelaw\Ium\Sales\Models\SalesOrder;
@@ -25,6 +26,8 @@ final class FulfillmentService
 {
     public function __construct(
         private readonly AuditService $audit,
+        private readonly InventoryBridge $inventory,
+        private readonly OrderService $orders,
     ) {}
 
     /**
@@ -204,9 +207,21 @@ final class FulfillmentService
      */
     public function markBatchShipped(FulfillmentBatch $batch, MarkShippedDto $dto): FulfillmentBatch
     {
+        if (in_array($batch->status, [FulfillmentBatchStatus::Shipped, FulfillmentBatchStatus::Delivered, FulfillmentBatchStatus::Cancelled], true)) {
+            throw InvalidOrderStateTransitionException::transition('FulfillmentBatch', $batch->status->value, FulfillmentBatchStatus::Shipped->value);
+        }
+
         $batch->loadMissing(['lines.orderLine', 'order.lines', 'order.batches']);
 
         return Ium::connection()->transaction(function () use ($batch, $dto): FulfillmentBatch {
+            $current = FulfillmentBatch::query()->lockForUpdate()->findOrFail($batch->id)->status;
+            if ($current !== $batch->status) {
+                throw InvalidOrderStateTransitionException::transition('FulfillmentBatch', $current->value, FulfillmentBatchStatus::Shipped->value);
+            }
+
+            if ($dto->serialNumbers !== []) {
+                $batch->metadata = ['serial_numbers' => array_values(array_unique(array_map('trim', $dto->serialNumbers)))] + ($batch->metadata ?? []);
+            }
             $batch->status = FulfillmentBatchStatus::Shipped;
             $batch->carrier_code = $dto->carrierCode ?? $batch->carrier_code;
             $batch->tracking_number = $dto->trackingNumber ?? $batch->tracking_number;
@@ -245,7 +260,80 @@ final class FulfillmentService
                 ]
             );
 
+            $this->inventory->shipped($batch);
+
             return $batch;
+        });
+    }
+
+    /**
+     * Ship what is left of an order in one step, confirming it first when needed. Nothing happens when
+     * it has already shipped, so it is safe to call for every sign that the order left.
+     *
+     * @param array<string, float>|null $quantities SKU => quantity in this parcel. Null ships all that is left
+     */
+    public function shipOrder(SalesOrder $order, ?MarkShippedDto $dto = null, ?array $quantities = null): ?FulfillmentBatch
+    {
+        return Ium::connection()->transaction(function () use ($order, $dto, $quantities): ?FulfillmentBatch {
+            /** @var SalesOrder $order */
+            $order = SalesOrder::query()->lockForUpdate()->findOrFail($order->id);
+
+            if (in_array($order->status, [OrderStatus::Cancelled, OrderStatus::CancellationPending], true)) {
+                throw InvalidOrderStateTransitionException::transition('SalesOrder', $order->status->value, OrderStatus::Shipped->value);
+            }
+
+            $parcel = [];
+            $rest = [];
+            foreach ($order->lines()->orderBy('id')->get() as $line) {
+                $left = round((float) $line->quantity - (float) $line->shipped_quantity, 4);
+                $take = $quantities === null ? $left : round(min($left, $quantities[$line->sku] ?? 0.0), 4);
+                if ($quantities !== null && isset($quantities[$line->sku])) {
+                    $quantities[$line->sku] = round($quantities[$line->sku] - $take, 4);
+                }
+                if ($take > 0.0) {
+                    $parcel[] = ['order_line_id' => $line->id, 'quantity' => $take];
+                }
+                if ($left - $take > 0.00001) {
+                    $rest[] = ['order_line_id' => $line->id, 'quantity' => round($left - $take, 4)];
+                }
+            }
+
+            if ($parcel === []) {
+                return null;
+            }
+
+            if (in_array($order->status, [OrderStatus::Draft, OrderStatus::PendingConfirmation], true)) {
+                $order = $this->orders->confirm($order);
+            }
+
+            // What was planned but has not left is planned again around this parcel
+            $open = $order->batches()
+                ->whereNotIn('status', [FulfillmentBatchStatus::Shipped->value, FulfillmentBatchStatus::Delivered->value, FulfillmentBatchStatus::Cancelled->value])
+                ->get();
+            $node = $open->first()?->sourcing_node_id ?? 'WH-MAIN';
+            $open->each(static function (FulfillmentBatch $batch): void {
+                $batch->lines()->delete();
+                $batch->delete();
+            });
+
+            foreach ([$parcel, $rest] as $i => $items) {
+                if ($items === []) {
+                    continue;
+                }
+                $batch = FulfillmentBatch::create([
+                    'batch_number' => $this->generateBatchNumber(),
+                    'sales_order_id' => $order->id,
+                    'sourcing_node_id' => $node,
+                    'status' => FulfillmentBatchStatus::Allocated,
+                    'shipping_address' => $order->shipping_address,
+                ]);
+                foreach ($items as $item) {
+                    $batch->lines()->create(['sales_order_line_id' => $item['order_line_id'], 'quantity' => $item['quantity']]);
+                }
+                $shipping = $i === 0 ? $batch : $shipping;
+            }
+
+            return $this->markBatchShipped($shipping->refresh(), $dto ?? new MarkShippedDto());
         });
     }
 

@@ -22,6 +22,13 @@ use Obelaw\Ium\Sales\Integrations\Accounting\Listeners\PostPaymentToAccountingLi
 use Obelaw\Ium\Sales\Integrations\Accounting\Listeners\PostRmaCreditToAccountingListener;
 use Obelaw\Ium\Sales\Integrations\Accounting\Listeners\ReverseOrderOnAccountingListener;
 use Obelaw\Ium\Sales\Integrations\Accounting\SalesAccountingBridge;
+use Obelaw\Ium\Inventory\Events\StockReceivedEvent;
+use Obelaw\Ium\Inventory\Events\StockRequestFailedEvent;
+use Obelaw\Ium\Inventory\Events\StockRequestIssuedEvent;
+use Obelaw\Ium\Sales\Events\FulfillmentStockIssued;
+use Obelaw\Ium\Sales\Events\ReturnedGoodsRestocked;
+use Obelaw\Ium\Sales\Integrations\Inventory\InventoryBridge;
+use Obelaw\Ium\Sales\Integrations\Shipping\ShipmentListener;
 use Obelaw\Ium\Sales\SalesDomain;
 use Obelaw\Ium\Sales\SalesManager;
 use Obelaw\Ium\Sales\Services\AclService;
@@ -200,6 +207,32 @@ final class ObelawSalesServiceProvider extends ServiceProvider
         Event::listen(OrderPaymentRecorded::class, PostPaymentToAccountingListener::class);
         Event::listen(OrderCancelled::class, ReverseOrderOnAccountingListener::class);
         Event::listen(RmaCreditApproved::class, PostRmaCreditToAccountingListener::class);
+
+        // Cost of what was shipped or returned, once the stock answered with it
+        Event::listen(static fn (FulfillmentStockIssued $event) => app(SalesAccountingBridge::class)->postShipmentCost($event->batch));
+        Event::listen(static fn (ReturnedGoodsRestocked $event) => app(SalesAccountingBridge::class)->postReturnedCost($event->line));
+
+        // Answers of the inventory module, which is optional
+        if (class_exists(StockRequestIssuedEvent::class)) {
+            Event::listen(static function (StockRequestIssuedEvent $event): void {
+                if ($event->referenceType === InventoryBridge::SHIPMENT) {
+                    app(InventoryBridge::class)->issued($event->referenceId, $event->lines);
+                }
+            });
+            Event::listen(static function (StockReceivedEvent $event): void {
+                if ($event->movement->reference_type === InventoryBridge::RETURN) {
+                    app(InventoryBridge::class)->restocked((string) $event->movement->reference_id);
+                }
+            });
+            Event::listen(static function (StockRequestFailedEvent $event): void {
+                if (in_array($event->referenceType, [InventoryBridge::SHIPMENT, InventoryBridge::RETURN], true)) {
+                    app(InventoryBridge::class)->failed($event->referenceType, $event->referenceId, $event->reason);
+                }
+            });
+        }
+
+        // A courier took the parcel (by name: the shipping module is optional)
+        Event::listen(ShipmentListener::EVENT, [ShipmentListener::class, 'handle']);
     }
 
     private function bindServices(): void

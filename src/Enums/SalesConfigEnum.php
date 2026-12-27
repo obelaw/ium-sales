@@ -20,6 +20,9 @@ enum SalesConfigEnum: string implements IumConfigEnum
     case AllowBackorders = 'ium.sales.allow_backorders';
     case RmaWindowDays = 'ium.sales.rma_window_days';
 
+    // Optional Inventory Integration
+    case InventoryEnabled = 'ium.sales.inventory.enabled';
+
     // Optional Accounting Integration
     case AccountingEnabled = 'ium.sales.accounting.enabled';
     case AccountingAutoPost = 'ium.sales.accounting.auto_post';

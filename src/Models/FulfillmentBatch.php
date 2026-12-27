@@ -8,6 +8,7 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Obelaw\Ium\Sales\Base\ModelBase;
 use Obelaw\Ium\Sales\Enums\FulfillmentBatchStatus;
+use Obelaw\Ium\Sales\Enums\StockStatus;
 
 /**
  * Fulfillment Batch / Split Shipment Model.
@@ -31,10 +32,13 @@ class FulfillmentBatch extends ModelBase
         'shipped_at',
         'delivered_at',
         'metadata',
+        'stock_status',
+        'stock_failure_reason',
     ];
 
     protected $casts = [
         'status' => FulfillmentBatchStatus::class,
+        'stock_status' => StockStatus::class,
         'shipping_address' => 'array',
         'promised_ship_date' => 'datetime',
         'shipped_at' => 'datetime',

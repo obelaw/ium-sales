@@ -20,10 +20,14 @@ class FulfillmentBatchLine extends ModelBase
         'fulfillment_batch_id',
         'sales_order_line_id',
         'quantity',
+        'cost',
+        'stock_lots',
     ];
 
     protected $casts = [
         'quantity' => 'float',
+        'cost' => 'float',
+        'stock_lots' => 'array',
     ];
 
     public function batch(): BelongsTo

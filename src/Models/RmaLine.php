@@ -7,6 +7,7 @@ namespace Obelaw\Ium\Sales\Models;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Obelaw\Ium\Sales\Base\ModelBase;
 use Obelaw\Ium\Sales\Enums\RmaDisposition;
+use Obelaw\Ium\Sales\Enums\StockStatus;
 
 /**
  * RMA Line Item Model.
@@ -26,6 +27,11 @@ class RmaLine extends ModelBase
         'disposition',
         'refund_amount',
         'notes',
+        'stock_status',
+        'stock_failure_reason',
+        'destination_bin_id',
+        'serial_numbers',
+        'stock_lots',
     ];
 
     protected $casts = [
@@ -34,6 +40,10 @@ class RmaLine extends ModelBase
         'quantity_approved' => 'float',
         'disposition' => RmaDisposition::class,
         'refund_amount' => 'float',
+        'stock_status' => StockStatus::class,
+        'destination_bin_id' => 'integer',
+        'serial_numbers' => 'array',
+        'stock_lots' => 'array',
     ];
 
     public function rma(): BelongsTo

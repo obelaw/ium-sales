@@ -52,6 +52,11 @@ return [
     | Optional Accounting (FMS) Integration Configuration
     |--------------------------------------------------------------------------
     */
+    // 'auto' takes shipped goods out of the stock where the inventory module is set up; false never does
+    'inventory' => [
+        'enabled' => env('IUM_SALES_INVENTORY_ENABLED', 'auto'),
+    ],
+
     'accounting' => [
         // Mode: 'auto' (detects if ium()->hasDomain('accounting')), true, or false
         'enabled' => env('IUM_SALES_ACCOUNTING_ENABLED', 'auto'),

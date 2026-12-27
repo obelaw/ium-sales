@@ -9,7 +9,7 @@ use InvalidArgumentException;
 final readonly class ReceiveRmaGoodsDto
 {
     /**
-     * @param array<int, array{rma_line_id: int, quantity_received: float, disposition?: string, notes?: string}> $items
+     * @param array<int, array{rma_line_id: int, quantity_received: float, disposition?: string, notes?: string, destination_bin_id?: int, serial_numbers?: array<string>}> $items
      */
     public function __construct(
         public array $items

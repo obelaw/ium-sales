@@ -11,8 +11,10 @@ use Obelaw\Ium\Sales\Enums\RmaDisposition;
 use Obelaw\Ium\Sales\Enums\RmaStatus;
 use Obelaw\Ium\Sales\Events\ReturnAuthorized;
 use Obelaw\Ium\Sales\Events\RmaCreditApproved;
+use Obelaw\Ium\Sales\Events\RmaGoodsReceived;
 use Obelaw\Ium\Sales\Exceptions\InvalidOrderStateTransitionException;
 use Obelaw\Ium\Sales\Exceptions\InvalidRmaQuantityException;
+use Obelaw\Ium\Sales\Integrations\Inventory\InventoryBridge;
 use Obelaw\Ium\Sales\Models\ReturnMerchandiseAuthorization;
 use Obelaw\Ium\Sales\Models\RmaLine;
 use Obelaw\Ium\Sales\Models\SalesOrder;
@@ -27,6 +29,7 @@ final class RmaService
 
     public function __construct(
         private readonly AuditService $audit,
+        private readonly InventoryBridge $inventory,
     ) {}
 
     /**
@@ -216,6 +219,8 @@ final class RmaService
                     'disposition' => $disposition,
                     'refund_amount' => $recalculatedRefund,
                     'notes' => $item['notes'] ?? $rmaLine->notes,
+                    'destination_bin_id' => $item['destination_bin_id'] ?? null,
+                    'serial_numbers' => $item['serial_numbers'] ?? null,
                 ]);
             }
 
@@ -228,6 +233,9 @@ final class RmaService
                 action: 'rma_goods_received',
                 after: ['status' => RmaStatus::Received->value]
             );
+
+            $this->inventory->received($locked);
+            Ium::connection()->afterCommit(static fn () => event(new RmaGoodsReceived($locked)));
 
             return $locked->load('lines.orderLine');
         });
