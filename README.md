@@ -106,6 +106,16 @@ All domain events are emitted asynchronously across bounded contexts:
 
 ---
 
+### Shipping, stock and cost
+
+- `fulfillment()->shipOrder($order)` ships what is left of an order and is safe to call twice. A courier shipment (`ium-shipping`) with the same order reference calls it too.
+- With `ium-inventory`, shipped products the stock knows are issued from it. `FulfillmentBatch` keeps `stock_status` and the reason of a refusal; `InventoryBridge::retryShipment()` sends it again. Set `ium.sales.inventory.enabled` to `false` to turn this off.
+- When the stock answers, each line gets its cost and lots, `FulfillmentStockIssued` fires, and the cost is posted (5000 / 1200). A line without a price is never posted in part.
+- `rmas()->receiveGoods()` puts lines with the `restock` disposition back into `destination_bin_id` at the cost they left with.
+- `MarkShippedDto::$serialNumbers` picks the lots of numbered goods, when a module registers `InventoryBridge::resolveSerialsUsing()`.
+
+---
+
 ## 5. Testing
 
 The module includes a comprehensive PestPHP test suite validating all domain invariants:
