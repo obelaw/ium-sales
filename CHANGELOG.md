@@ -2,6 +2,16 @@
 
 All notable changes to `obelaw/ium-sales` will be documented in this file.
 
+## v1.5.0 - 2027-01-01
+
+### Added
+- Invoices, payments and credit notes carry the customer (`party_type` `sales_customer`), so the ledger knows what each one owes. What settles an older invoice without a name stays without one.
+- `accounts.cash`, and the accounts a workspace keeps in `Ium::settings()` under `ium.sales.accounting.accounts.*`.
+
+### Changed
+- Payments made in cash, including on delivery, go to cash (`1000`) instead of the bank.
+- `IUM_SALES_ACC_*` is followed now; it was read by nothing.
+
 ## v1.0.0
 
 ### Added
