@@ -67,6 +67,7 @@ return [
             'tax_payable' => env('IUM_SALES_ACC_TAX', '2200'),
             'shipping'    => env('IUM_SALES_ACC_SHIPPING', '4100'),
             'bank'        => env('IUM_SALES_ACC_BANK', '1010'),
+            'cash'        => env('IUM_SALES_ACC_CASH', '1000'),   // Payments made in cash
             'cogs'        => env('IUM_SALES_ACC_COGS', '5000'),
             'inventory'   => env('IUM_SALES_ACC_INVENTORY', '1200'),
             'returns'     => env('IUM_SALES_ACC_RETURNS', '4200'),

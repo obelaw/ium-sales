@@ -31,6 +31,7 @@ enum SalesConfigEnum: string implements IumConfigEnum
     case AccountingTaxPayableCode = 'ium.sales.accounting.accounts.tax_payable';
     case AccountingShippingCode = 'ium.sales.accounting.accounts.shipping';
     case AccountingBankCode = 'ium.sales.accounting.accounts.bank';
+    case AccountingCashCode = 'ium.sales.accounting.accounts.cash';
     case AccountingCogsCode = 'ium.sales.accounting.accounts.cogs';
     case AccountingInventoryCode = 'ium.sales.accounting.accounts.inventory';
     case AccountingReturnsCode = 'ium.sales.accounting.accounts.returns';

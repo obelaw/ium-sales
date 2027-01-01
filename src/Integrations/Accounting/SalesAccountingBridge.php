@@ -4,8 +4,12 @@ declare(strict_types=1);
 
 namespace Obelaw\Ium\Sales\Integrations\Accounting;
 
+use Illuminate\Database\Eloquent\Relations\Relation;
 use Illuminate\Support\Facades\Log;
+use Obelaw\Ium\Accounting\Models\JournalEntry;
+use Obelaw\Ium\Facades\Ium;
 use Obelaw\Ium\Sales\Enums\SalesConfigEnum;
+use Obelaw\Ium\Sales\Models\Customer;
 use Obelaw\Ium\Sales\Models\FulfillmentBatch;
 use Obelaw\Ium\Sales\Models\FulfillmentBatchLine;
 use Obelaw\Ium\Sales\Models\ReturnMerchandiseAuthorization;
@@ -25,6 +29,12 @@ use Throwable;
 class SalesAccountingBridge
 {
     private const ACL_DTO_CLASS = '\Obelaw\Ium\Accounting\Data\AclIngestData';
+
+    /** The name a customer has on a journal line, whoever writes it */
+    public const PARTY_TYPE = 'sales_customer';
+
+    /** Payments that end in the cash drawer; the rest go to the bank */
+    public const CASH_METHODS = ['cash', 'cod', 'cash_on_delivery'];
 
     /**
      * Determine if the accounting domain is available and enabled.
@@ -126,8 +136,8 @@ class SalesAccountingBridge
                 return null;
             }
 
-            $cogs = (string) ium_config(SalesConfigEnum::AccountingCogsCode, '5000');
-            $inventory = (string) ium_config(SalesConfigEnum::AccountingInventoryCode, '1200');
+            $cogs = $this->account(SalesConfigEnum::AccountingCogsCode, '5000');
+            $inventory = $this->account(SalesConfigEnum::AccountingInventoryCode, '1200');
 
             return $this->post($payload + [
                 'currency' => $currency,
@@ -146,8 +156,7 @@ class SalesAccountingBridge
     /**
      * Ingest commercial invoice into Accounting General Ledger.
      *
-     * Multi-line zero-sum voucher when tax or shipping is present:
-     *   Debit:  Accounts Receivable (1100)  = grand_total
+     *   Debit:  Accounts Receivable (1100)  = grand_total, in the name of the customer
      *   Credit: Sales Revenue (4000)        = grand_total - tax - shipping
      *   Credit: Tax Payable (2200)          = tax_total       (when > 0)
      *   Credit: Shipping Revenue (4100)     = shipping_total  (when > 0)
@@ -165,10 +174,10 @@ class SalesAccountingBridge
         }
 
         try {
-            $receivablesCode = (string) ium_config(SalesConfigEnum::AccountingReceivablesCode, '1100');
-            $revenueCode = (string) ium_config(SalesConfigEnum::AccountingRevenueCode, '4000');
-            $taxPayableCode = (string) ium_config(SalesConfigEnum::AccountingTaxPayableCode, '2200');
-            $shippingCode = (string) ium_config(SalesConfigEnum::AccountingShippingCode, '4100');
+            $receivablesCode = $this->account(SalesConfigEnum::AccountingReceivablesCode, '1100');
+            $revenueCode = $this->account(SalesConfigEnum::AccountingRevenueCode, '4000');
+            $taxPayableCode = $this->account(SalesConfigEnum::AccountingTaxPayableCode, '2200');
+            $shippingCode = $this->account(SalesConfigEnum::AccountingShippingCode, '4100');
             $autoPost = (bool) ium_config(SalesConfigEnum::AccountingAutoPost, true);
 
             $taxMinor = $order->tax_total_minor;
@@ -196,48 +205,27 @@ class SalesAccountingBridge
                 ],
             ];
 
-            if ($taxMinor > 0 || $shippingMinor > 0) {
-                $lines = [
-                    [
-                        'account_code' => $receivablesCode,
-                        'type' => 'debit',
-                        'amount' => $grandTotalMinor,
-                        'narration' => sprintf('Accounts receivable for order [%s]', $order->order_number),
-                    ],
-                ];
-
-                if ($netRevenueMinor > 0) {
-                    $lines[] = [
-                        'account_code' => $revenueCode,
+            $payload['lines'] = [
+                [
+                    'account_code' => $receivablesCode,
+                    'type' => 'debit',
+                    'amount' => $grandTotalMinor,
+                    'narration' => sprintf('Accounts receivable for order [%s]', $order->order_number),
+                ] + $this->party($order),
+            ];
+            foreach ([
+                [$revenueCode, $netRevenueMinor, 'Sales revenue for order [%s]'],
+                [$taxPayableCode, $taxMinor, 'Sales tax payable for order [%s]'],
+                [$shippingCode, $shippingMinor, 'Shipping revenue for order [%s]'],
+            ] as [$code, $amount, $narration]) {
+                if ($amount > 0) {
+                    $payload['lines'][] = [
+                        'account_code' => $code,
                         'type' => 'credit',
-                        'amount' => $netRevenueMinor,
-                        'narration' => sprintf('Sales revenue for order [%s]', $order->order_number),
+                        'amount' => $amount,
+                        'narration' => sprintf($narration, $order->order_number),
                     ];
                 }
-
-                if ($taxMinor > 0) {
-                    $lines[] = [
-                        'account_code' => $taxPayableCode,
-                        'type' => 'credit',
-                        'amount' => $taxMinor,
-                        'narration' => sprintf('Sales tax payable for order [%s]', $order->order_number),
-                    ];
-                }
-
-                if ($shippingMinor > 0) {
-                    $lines[] = [
-                        'account_code' => $shippingCode,
-                        'type' => 'credit',
-                        'amount' => $shippingMinor,
-                        'narration' => sprintf('Shipping revenue for order [%s]', $order->order_number),
-                    ];
-                }
-
-                $payload['lines'] = $lines;
-            } else {
-                $payload['amount'] = $grandTotalMinor;
-                $payload['debit_account_code'] = $receivablesCode;
-                $payload['credit_account_code'] = $revenueCode;
             }
 
             $entry = $this->post($payload);
@@ -263,8 +251,8 @@ class SalesAccountingBridge
     /**
      * Ingest customer payment receipt into General Ledger.
      *
-     * Debit: Bank / Cash (1010)
-     * Credit: Accounts Receivable (1100)
+     * Debit: Cash (1000) when it was paid in cash, or Bank (1010)
+     * Credit: Accounts Receivable (1100), in the name of the customer
      */
     public function postPaymentReceipt(SalesOrder $order, SalesOrderPayment $payment): ?object
     {
@@ -282,18 +270,21 @@ class SalesAccountingBridge
         }
 
         try {
-            $bankCode = (string) ium_config(SalesConfigEnum::AccountingBankCode, '1010');
-            $receivablesCode = (string) ium_config(SalesConfigEnum::AccountingReceivablesCode, '1100');
+            $moneyCode = in_array($payment->payment_method, self::CASH_METHODS, true)
+                ? $this->account(SalesConfigEnum::AccountingCashCode, '1000')
+                : $this->account(SalesConfigEnum::AccountingBankCode, '1010');
+            $receivablesCode = $this->account(SalesConfigEnum::AccountingReceivablesCode, '1100');
             $autoPost = (bool) ium_config(SalesConfigEnum::AccountingAutoPost, true);
 
             $entry = $this->post([
                 'event_name' => 'sales.payment.received',
                 'document_reference' => $payment->payment_reference,
                 'transaction_date' => $payment->paid_at?->format('Y-m-d') ?? date('Y-m-d'),
-                'amount' => $amountMinor,
                 'currency' => $currency,
-                'debit_account_code' => $bankCode,
-                'credit_account_code' => $receivablesCode,
+                'lines' => [
+                    ['account_code' => $moneyCode, 'type' => 'debit', 'amount' => $amountMinor],
+                    ['account_code' => $receivablesCode, 'type' => 'credit', 'amount' => $amountMinor] + $this->partyOfInvoice($order, $receivablesCode),
+                ],
                 'source_type' => 'sales_order_payment',
                 'source_id' => $payment->id,
                 'auto_post' => $autoPost,
@@ -328,7 +319,7 @@ class SalesAccountingBridge
      * Ingest customer return credit note into General Ledger.
      *
      * Debit: Sales Returns & Allowances (4200)
-     * Credit: Accounts Receivable (1100)
+     * Credit: Accounts Receivable (1100), in the name of the customer
      */
     public function postRmaCreditNote(ReturnMerchandiseAuthorization $rma, float $refundAmount): ?object
     {
@@ -345,18 +336,19 @@ class SalesAccountingBridge
         }
 
         try {
-            $returnsCode = (string) ium_config(SalesConfigEnum::AccountingReturnsCode, '4200');
-            $receivablesCode = (string) ium_config(SalesConfigEnum::AccountingReceivablesCode, '1100');
+            $returnsCode = $this->account(SalesConfigEnum::AccountingReturnsCode, '4200');
+            $receivablesCode = $this->account(SalesConfigEnum::AccountingReceivablesCode, '1100');
             $autoPost = (bool) ium_config(SalesConfigEnum::AccountingAutoPost, true);
 
             $entry = $this->post([
                 'event_name' => 'sales.rma.credit_approved',
                 'document_reference' => $rma->rma_number,
                 'transaction_date' => date('Y-m-d'),
-                'amount' => $amountMinor,
                 'currency' => $currency,
-                'debit_account_code' => $returnsCode,
-                'credit_account_code' => $receivablesCode,
+                'lines' => [
+                    ['account_code' => $returnsCode, 'type' => 'debit', 'amount' => $amountMinor],
+                    ['account_code' => $receivablesCode, 'type' => 'credit', 'amount' => $amountMinor] + ($rma->order === null ? [] : $this->partyOfInvoice($rma->order, $receivablesCode)),
+                ],
                 'source_type' => 'rma',
                 'source_id' => $rma->id,
                 'auto_post' => $autoPost,
@@ -397,19 +389,12 @@ class SalesAccountingBridge
         }
 
         try {
-            $modelClass = '\Obelaw\Ium\Accounting\Models\JournalEntry';
-            if (! class_exists($modelClass)) {
-                return null;
-            }
-
             $acl = ium()->accounting()->acl();
             if (method_exists($acl, 'withdraw')) {
                 $acl->withdraw('sales:order:invoice:' . $order->id);
             }
 
-            // An invoice that was refused and sent again is not in the metadata of the order
-            $journalEntry = $modelClass::find((int) ($order->metadata['accounting_journal_entry_id'] ?? 0))
-                ?? $modelClass::where('idempotency_key', 'sales:order:invoice:' . $order->id)->first();
+            $journalEntry = $this->invoiceEntry($order);
             if (! $journalEntry) {
                 return null;
             }
@@ -432,5 +417,50 @@ class SalesAccountingBridge
 
             return null;
         }
+    }
+
+    /**
+     * The account the workspace chose for this, or the configured one.
+     */
+    private function account(SalesConfigEnum $account, string $default): string
+    {
+        return (string) (ium_config($account) ?: Ium::settings()->get($account->value, $default) ?: $default);
+    }
+
+    /**
+     * Who owes the order. Orders of guests, or of customers kept in another module, have nobody here.
+     *
+     * @return array{party_type?: string, party_id?: int}
+     */
+    private function party(SalesOrder $order): array
+    {
+        $model = Relation::getMorphedModel((string) $order->customer_type) ?? (string) $order->customer_type;
+
+        return is_a($model, Customer::class, true) && (int) $order->customer_id > 0
+            ? ['party_type' => self::PARTY_TYPE, 'party_id' => (int) $order->customer_id]
+            : [];
+    }
+
+    /**
+     * What settles an invoice carries the name only if the invoice does: older invoices were posted without
+     * it, and a payment alone would show the customer as paid in advance.
+     *
+     * @return array{party_type?: string, party_id?: int}
+     */
+    private function partyOfInvoice(SalesOrder $order, string $receivablesCode): array
+    {
+        $invoice = $this->invoiceEntry($order);
+        $owed = $invoice?->lines()->whereHas('account', static fn ($query) => $query->where('code', $receivablesCode))->first();
+
+        return $owed !== null && $owed->party_id === null ? [] : $this->party($order);
+    }
+
+    /**
+     * An invoice that was refused and sent again is not in the metadata of the order.
+     */
+    private function invoiceEntry(SalesOrder $order): ?JournalEntry
+    {
+        return JournalEntry::find((int) ($order->metadata['accounting_journal_entry_id'] ?? 0))
+            ?? JournalEntry::where('idempotency_key', 'sales:order:invoice:' . $order->id)->first();
     }
 }
