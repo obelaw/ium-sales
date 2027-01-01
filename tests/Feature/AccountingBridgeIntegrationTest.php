@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 use Illuminate\Support\Facades\Artisan;
+use Illuminate\Support\Facades\DB;
 use Obelaw\Ium\Accounting\Data\CreateAccountData;
 use Obelaw\Ium\Accounting\Data\CreateFiscalYearData;
 use Obelaw\Ium\Accounting\Data\CreateJournalData;
@@ -10,8 +11,12 @@ use Obelaw\Ium\Accounting\Enums\AccountClassification;
 use Obelaw\Ium\Accounting\Enums\AccountType;
 use Obelaw\Ium\Accounting\Enums\JournalType;
 use Obelaw\Ium\Accounting\Enums\NormalBalance;
+use Obelaw\Ium\Accounting\Models\Account;
 use Obelaw\Ium\Accounting\Models\JournalEntry;
+use Obelaw\Ium\Accounting\Models\JournalEntryLine;
 use Obelaw\Ium\Accounting\Providers\ObelawAccountingServiceProvider;
+use Obelaw\Ium\Facades\Ium;
+use Obelaw\Ium\Sales\Data\CreateCustomerDto;
 use Obelaw\Ium\Sales\Data\CreateRmaDto;
 use Obelaw\Ium\Sales\Data\CreateSalesOrderDto;
 use Obelaw\Ium\Sales\Data\MarkShippedDto;
@@ -20,6 +25,7 @@ use Obelaw\Ium\Sales\Data\RecordOrderPaymentDto;
 use Obelaw\Ium\Sales\Data\RmaLineDto;
 use Obelaw\Ium\Sales\Data\SalesOrderLineDto;
 use Obelaw\Ium\Sales\Integrations\Accounting\SalesAccountingBridge;
+use Obelaw\Ium\Sales\Models\Customer;
 
 beforeEach(function () {
     if (! class_exists(ObelawAccountingServiceProvider::class)) {
@@ -28,7 +34,7 @@ beforeEach(function () {
 
     app()->register(ObelawAccountingServiceProvider::class);
 
-    foreach (\Obelaw\Ium\Facades\Ium::modules()->get('accounting')->migrationPaths as $path) {
+    foreach (Ium::modules()->get('accounting')->migrationPaths as $path) {
         if (is_dir($path)) {
             Artisan::call('migrate', ['--path' => $path, '--realpath' => true]);
         }
@@ -285,4 +291,40 @@ it('automatically posts credit note voucher on GL when customer return RMA is ap
     expect($creditLine->amount)->toBe(50000);
     expect($debitLine->account->code)->toBe('4200');
     expect($creditLine->account->code)->toBe('1100');
+});
+
+it('keeps what each customer owes in their name, and puts cash in the cash drawer', function () {
+    ium()->accounting()->accounts()->create(new CreateAccountData('1000', 'Cash', AccountType::ASSET));
+    $customer = ium()->sales()->customers()->create(new CreateCustomerDto(name: 'Mona'));
+    $sell = fn (?string $type = Customer::class) => ium()->sales()->orders()->confirm(ium()->sales()->orders()->create(new CreateSalesOrderDto(
+        lines: [new SalesOrderLineDto(sku: 'A', name: 'A', unitPrice: 100.0, quantity: 1.0)],
+        customerType: $type, customerId: $customer->id, shippingTotal: 10.0,
+    )));
+    $pay = fn ($order, float $amount, string $method) => ium()->sales()->payments()->recordPayment(new RecordOrderPaymentDto(salesOrderId: $order->id, amount: $amount, paymentMethod: $method));
+    $owes = fn (): int => ium()->accounting()->reports()->partnerLedger('sales_customer', $customer->id)->closingBalance;
+    $balance = fn (string $code): int => Account::where('code', $code)->value('current_balance');
+
+    $order = $sell();
+    expect($owes())->toBe(11000);
+    $pay($order, 30.0, 'cash');
+    $pay($order, 20.0, 'cod');
+    $pay($order, 60.0, 'instapay');
+    expect($owes())->toBe(0)->and([$balance('1000'), $balance('1010'), $balance('1100')])->toBe([5000, 6000, 0]);
+
+    // Somebody who is not in the list of customers has no name here
+    $sell('App\\Models\\Member');
+    expect($owes())->toBe(0)->and($balance('1100'))->toBe(11000);
+
+    // An invoice posted before entries had names is settled without one
+    $old = $sell();
+    DB::table((new JournalEntryLine())->getTable())->where('journal_entry_id', $old->refresh()->metadata['accounting_journal_entry_id'])->update(['party_type' => null, 'party_id' => null]);
+    $before = $owes();
+    $pay($old, 110.0, 'cash');
+    expect($owes())->toBe($before);
+
+    // The accounts are the ones the workspace chose
+    ium()->accounting()->accounts()->create(new CreateAccountData('1020', 'Wallet', AccountType::ASSET));
+    Ium::settings()->set('ium.sales.accounting.accounts.bank', '1020');
+    $pay($sell(), 110.0, 'instapay');
+    expect($balance('1020'))->toBe(11000)->and($balance('1010'))->toBe(6000);
 });
